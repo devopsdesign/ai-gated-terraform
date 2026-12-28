@@ -11,8 +11,9 @@ flowchart LR
     R --> S[AI summary of the plan<br/>optional]
     S --> C[Review comment on the PR<br/>risk label if high]
     C --> M[Merge to main]
-    M --> G{Human approval<br/>production environment}
-    G -- approved --> A[terraform apply]
+    M --> F[Plan on main<br/>saved to a file]
+    F --> G{Human approval<br/>production environment}
+    G -- approved --> A[Apply that saved plan]
 ```
 
 ## Why it is built this way
@@ -25,6 +26,9 @@ flowchart LR
   labeled as generated and must be checked against the plan.
 - **A person approves every apply.** The apply job runs in the `production`
   GitHub environment, which waits for a required reviewer.
+- **What was approved is what runs.** After the merge, the plan is saved and shown
+  on the run page. The apply job checks its SHA-256 and applies that same file; it
+  never makes a new plan after the approval.
 - **The gate fails safe.** If the model times out, the review still posts with
   the rule-based result.
 
@@ -36,7 +40,7 @@ flowchart LR
 | `scripts/ai_review.py` | Reads `terraform show -json`, applies the risk rules, optionally asks a model for a summary, writes the PR comment. |
 | `tests/` | Unit tests with sample plans (low, high, empty, many changes). |
 | `.github/workflows/plan-review.yml` | On every PR: fmt, validate, plan, tests, review comment, `risk:high` label. |
-| `.github/workflows/apply.yml` | On merge to `main`: waits for approval, then plans and applies. |
+| `.github/workflows/apply.yml` | On merge to `main`: saves a plan, waits for approval, then applies that saved plan. |
 
 ## Run it locally
 
@@ -62,5 +66,13 @@ pytest -q tests
 
 Replace the providers in `main.tf` and give the workflows short-lived credentials
 (for example OIDC to a cloud role). The review script reads the plan format, so it
-does not change. Add your own sensitive resource types to `SENSITIVE_TYPES` in
+does not change. Two more things to set up first:
+
+- **Remote state with locking.** This demo keeps no state between runs. With remote
+  state, Terraform also rejects a saved plan if the state changed after it was made.
+- **Private plan files.** A saved plan can hold secrets in plain text, and anyone
+  signed in to GitHub can download artifacts from a public repository. Use a private
+  repository or encrypt the plan before uploading it.
+
+Add your own sensitive resource types to `SENSITIVE_TYPES` in
 `scripts/ai_review.py`.

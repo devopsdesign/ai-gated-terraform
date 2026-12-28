@@ -9,12 +9,67 @@ on:
 permissions:
   contents: read
 
+# One run at a time, from plan to apply, so no other run can change the
+# infrastructure while a plan is waiting for approval.
 concurrency:
   group: apply-production
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Init
+        run: terraform init -input=false
+
+      - name: Plan and save it
+        id: plan
+        run: |
+          # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes
+          code=0
+          terraform plan -input=false -detailed-exitcode -out=tfplan || code=$?
+          case "$code" in
+            0) echo "has_changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$code" ;;
+          esac
+          echo "sha256=$(sha256sum tfplan | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          terraform show -json tfplan > plan.json
+
+      - name: Show the plan to the approver
+        working-directory: .
+        run: |
+          python3 scripts/ai_review.py terraform/plan.json --out review.md --no-llm
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+
+      # The lock file travels with the plan so apply uses the same provider versions.
+      - name: Keep the exact plan for the apply job
+        if: steps.plan.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: |
+            terraform/tfplan
+            terraform/.terraform.lock.hcl
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 5
+
   apply:
+    needs: plan
+    if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     # The human approval gate: in Settings > Environments > production,
     # add yourself under "Required reviewers". The job waits until someone approves.
@@ -24,10 +79,24 @@ jobs:
         working-directory: terraform
     steps:
       - uses: actions/checkout@v4
+
       - uses: hashicorp/setup-terraform@v3
-      - name: Init
-        run: terraform init -input=false
-      - name: Plan again on main
-        run: terraform plan -input=false -out=tfplan
-      - name: Apply the reviewed plan
+        with:
+          terraform_wrapper: false
+
+      - name: Get the approved plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: terraform
+
+      - name: Check it is the plan that was approved
+        env:
+          EXPECTED: ${{ needs.plan.outputs.sha256 }}
+        run: echo "$EXPECTED  tfplan" | sha256sum --check --strict
+
+      - name: Init with the same provider versions
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Apply the approved plan
         run: terraform apply -input=false tfplan
